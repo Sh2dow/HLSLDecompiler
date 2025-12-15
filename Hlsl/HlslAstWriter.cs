@@ -12,6 +12,7 @@ namespace HlslDecompiler.Hlsl
         private NodeCompiler _compiler;
         private NodeGrouper _grouper;
         private TemplateMatcher _templateMatcher;
+        private TempAssignmentOrder _tempAssignmentOrder = new TempAssignmentOrder();
 
         public HlslAstWriter(ShaderModel shader)
             : base(shader)
@@ -24,10 +25,8 @@ namespace HlslDecompiler.Hlsl
             _grouper = new NodeGrouper(_registers);
             _templateMatcher = new TemplateMatcher(_grouper);
 
-            // SM4 patch: finalize statements and write all
-            // (if StatementFinalizer is not present, skip this step)
-            // StatementFinalizer.Finalize(ast.Statements);
-            WriteStatements(ast.Statement is StatementSequence seq ? seq.Statements : new List<IStatement> { ast.Statement });
+            StatementFinalizer.Finalize(ast.Statements);
+            WriteStatements(ast.Statements);
         }
 
         private void WriteStatements(IList<IStatement> statements)
@@ -64,10 +63,6 @@ namespace HlslDecompiler.Hlsl
             {
                 WriteReturnStatement(returnStatement);
             }
-            else if (statement is StatementSequence sequence)
-            {
-                WriteStatements(sequence.Statements);
-            }
             else
             {
                 throw new NotImplementedException();
@@ -76,9 +71,18 @@ namespace HlslDecompiler.Hlsl
 
         private void WriteAssignmentStatement(AssignmentStatement assignmentStatement)
         {
-            // Only outputs to temp registers
-            var tempComponents = assignmentStatement.Outputs
-                .Where(o => o.Key.RegisterKey.IsTempRegister)
+            var tempComponents = (IDictionary<HlslDecompiler.DirectXShaderModel.RegisterComponentKey, HlslTreeNode>) assignmentStatement.Outputs
+                .Where(o => {
+                    if (!o.Key.RegisterKey.IsTempRegister)
+                    {
+                        return false;
+                    }
+                    if (assignmentStatement.Inputs.TryGetValue(o.Key, out var inputNode) && o.Value == inputNode)
+                    {
+                        return false;
+                    }
+                    return true;
+                })
                 .ToDictionary(o => o.Key, o => o.Value);
             foreach (var temp in GroupAssignments(tempComponents))
             {
@@ -86,12 +90,11 @@ namespace HlslDecompiler.Hlsl
                 WriteLine(compiled);
             }
 
-            // Outputs to output registers
-            var outputs = GroupComponents(assignmentStatement.Outputs.Where(o => o.Key.RegisterKey.IsOutput))
-                .ToDictionary(r => r.Key, r => Reduce(r.Value));
-            foreach (var rootGroup in outputs.OrderBy(o => o.Key.Number))
+            Dictionary<RegisterKey, HlslTreeNode[]> outputs =
+                GroupComponents(assignmentStatement.Outputs.Where(o => o.Key.RegisterKey.IsOutput));
+            foreach (var rootGroup in outputs.OrderBy<KeyValuePair<RegisterKey, HlslTreeNode[]>, int>(o => o.Key.Number))
             {
-                var outputRegister = _registers.MethodOutputRegisters[rootGroup.Key];
+                RegisterDeclaration outputRegister = _registers.RegisterDeclarations[rootGroup.Key];
                 string compiled = _compiler.Compile(rootGroup.Value);
                 WriteLine($"o.{outputRegister.Name} = {compiled};");
             }
@@ -99,7 +102,7 @@ namespace HlslDecompiler.Hlsl
 
         private void WriteClipStatement(ClipStatement clip)
         {
-            string compiled = _compiler.Compile(Reduce(clip.Value));
+            string compiled = _compiler.Compile(clip.Values.Select(Reduce));
             WriteLine($"clip({compiled});");
         }
 
@@ -108,7 +111,7 @@ namespace HlslDecompiler.Hlsl
             string variableName = "i";
             WriteLine($"for (int {variableName} = 0; {variableName} < {loop.RepeatCount}; {variableName}++) {{");
             indent += "\t";
-            WriteStatements(loop.Body.Statements);
+            WriteStatements(loop.Body);
             indent = indent.Substring(0, indent.Length - 1);
             WriteLine("}");
         }
@@ -124,37 +127,61 @@ namespace HlslDecompiler.Hlsl
 
         private void WriteIfStatement(IfStatement ifStatement)
         {
-            string comparison = _compiler.Compile(Reduce(ifStatement.Comparison));
+            WriteIfStatementTempVariables(ifStatement);
+
+            string comparison = _compiler.Compile(ifStatement.Comparison.Select(Reduce));
             WriteLine($"if ({comparison}) {{");
             indent += "\t";
-            WriteStatements(ifStatement.TrueBody.Statements);
+            WriteStatements(ifStatement.TrueBody);
             indent = indent.Substring(0, indent.Length - 1);
             if (ifStatement.FalseBody != null)
             {
                 WriteLine("} else {");
                 indent += "\t";
-                WriteStatements(ifStatement.FalseBody.Statements);
+                WriteStatements(ifStatement.FalseBody);
                 indent = indent.Substring(0, indent.Length - 1);
                 WriteLine("}");
             }
         }
 
+        private void WriteIfStatementTempVariables(IfStatement ifStatement)
+        {
+            var newAssignments = (IDictionary<HlslDecompiler.DirectXShaderModel.RegisterComponentKey, HlslTreeNode>) ifStatement.Outputs
+                .Where(o => o.Value is TempVariableNode)
+                .Where(o => !ifStatement.Inputs.ContainsKey(o.Key))
+                .ToDictionary(o => o.Key, o => o.Value);
+            if (newAssignments.Count > 0)
+            {
+                foreach (var group in GroupAssignments(newAssignments))
+                {
+                    // Compile variable with all components
+                    _compiler.Compile(group);
+
+                    var variable = group.First() as TempVariableNode;
+                    string size = variable.VariableSize != 1 ? variable.VariableSize.ToString() : "";
+                    WriteLine($"float{size} t{variable.DeclarationIndex};");
+                }
+            }
+        }
+
         private void WriteReturnStatement(ReturnStatement returnStatement)
         {
-            var outputs = GroupComponents(returnStatement.Closure.Outputs.Where(o => o.Key.RegisterKey.IsOutput))
-                .ToDictionary(r => r.Key, r => Reduce(r.Value));
+            Dictionary<RegisterKey, HlslTreeNode[]> outputs =
+                GroupComponents(returnStatement.Outputs.Where(o => o.Key.RegisterKey.IsOutput))
+                    .ToDictionary(r => r.Key, r => r.Value.Select(n => Reduce(n)).ToArray());
+
             if (outputs.Count == 1)
             {
                 var rootGroup = outputs.First();
-                var outputRegister = _registers.MethodOutputRegisters[rootGroup.Key];
+                var outputRegister = _registers.RegisterDeclarations[rootGroup.Key];
                 string compiled = _compiler.Compile(rootGroup.Value);
                 WriteLine($"return {compiled};");
             }
             else
             {
-                foreach (var rootGroup in outputs.OrderBy(o => o.Key.Number))
+                foreach (var rootGroup in outputs.OrderBy(t => t.Value, _tempAssignmentOrder).ThenBy(o => o.Key.Number))
                 {
-                    var outputRegister = _registers.MethodOutputRegisters[rootGroup.Key];
+                    RegisterDeclaration outputRegister = _registers.RegisterDeclarations[rootGroup.Key];
                     string compiled = _compiler.Compile(rootGroup.Value);
                     WriteLine($"o.{outputRegister.Name} = {compiled};");
                 }
@@ -163,26 +190,43 @@ namespace HlslDecompiler.Hlsl
 
         private HlslTreeNode Reduce(HlslTreeNode node)
         {
-            return _templateMatcher.Reduce(node);
+            node = _templateMatcher.Reduce(node);
+            NodeFinalizer.Finalize(new List<HlslTreeNode> { node });
+            return node;
         }
 
-        private static Dictionary<RegisterKey, HlslTreeNode> GroupComponents(IEnumerable<KeyValuePair<RegisterComponentKey, HlslTreeNode>> outputsByComponent)
+        private List<HlslTreeNode[]> GroupAssignments(IDictionary<HlslDecompiler.DirectXShaderModel.RegisterComponentKey, HlslTreeNode> outputs)
+        {
+            var nodeGrouper = new NodeGrouper(_registers);
+
+            var groups = new List<HlslTreeNode[]>();
+            foreach (var registerGroup in outputs
+                .Where(o => o.Key.RegisterKey.IsTempRegister || o.Key.RegisterKey.IsOutput)
+                .OrderBy(o => o.Key.ComponentIndex)
+                .GroupBy(o => o.Key.RegisterKey)
+                .Select(o => o.Select(c => Reduce(c.Value)).ToArray())
+                .Order(_tempAssignmentOrder))
+            {
+                var registerNodes = registerGroup.ToList();
+                _compiler.Compile(registerNodes);
+                foreach (var componentGroup in nodeGrouper.GroupComponents(registerNodes)) {
+                    groups.Add(componentGroup.ToArray());
+                }
+            }
+            groups.Sort(_tempAssignmentOrder);
+            return groups;
+        }
+
+        private static Dictionary<RegisterKey, HlslTreeNode[]> GroupComponents(IEnumerable<KeyValuePair<HlslDecompiler.DirectXShaderModel.RegisterComponentKey, HlslTreeNode>> outputsByComponent)
         {
             return outputsByComponent
-                .OrderBy(o => o.Key.ComponentIndex)
                 .GroupBy(o => o.Key.RegisterKey)
-                .ToDictionary(
+                .ToDictionary<IGrouping<RegisterKey, KeyValuePair<RegisterComponentKey, HlslTreeNode>>, RegisterKey, HlslTreeNode[]>(
                     o => o.Key,
-                    o => (HlslTreeNode)new GroupNode(o.Select(o => o.Value).ToArray()));
-        }
-
-        private static List<HlslTreeNode[]> GroupAssignments(Dictionary<RegisterComponentKey, HlslTreeNode> outputs)
-        {
-            return outputs
-                .OrderBy(o => o.Key.ComponentIndex)
-                .GroupBy(o => o.Key.RegisterKey)
-                .Select(o => o.Select(c => c.Value).ToArray())
-                .ToList();
+                    o => o
+                        .OrderBy(x => x.Key.ComponentIndex)
+                        .Select(x => x.Value)
+                        .ToArray());
         }
 
         protected override void WriteMethodBody()

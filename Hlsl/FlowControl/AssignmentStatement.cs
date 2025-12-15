@@ -1,16 +1,32 @@
 using System.Collections.Generic;
+using System.Linq;
+using HlslDecompiler.DirectXShaderModel;
 
 namespace HlslDecompiler.Hlsl.FlowControl
 {
     public class AssignmentStatement : IStatement
     {
-        public AssignmentStatement(Dictionary<DirectXShaderModel.RegisterComponentKey, HlslTreeNode> outputs)
+        public IDictionary<RegisterComponentKey, HlslTreeNode> Inputs { get; }
+        public IDictionary<RegisterComponentKey, HlslTreeNode> Outputs { get; }
+
+        public AssignmentStatement(IDictionary<RegisterComponentKey, HlslTreeNode> inputs)
         {
-            Outputs = outputs;
+            Inputs = inputs.ToDictionary();
+            Outputs = inputs.ToDictionary();
         }
 
-        public Dictionary<DirectXShaderModel.RegisterComponentKey, HlslTreeNode> Outputs { get; }
-        public Closure Closure => null; // Not used in this context
+        public override string ToString()
+        {
+            string keys = "";
+            string values = "";
+            foreach (var output in Outputs)
+            {
+                if (keys.Length != 0) keys += ", ";
+                keys += output.Key.ToString();
+                if (values.Length != 0) values += ", ";
+                values += output.Value.ToString();
+            }
+            return keys + " = " + values;
+        }
     }
 }
-

@@ -46,5 +46,7 @@
         {
             return $"{OperandType}{Number}";
         }
+
+        public float[] ImmediateSingle { get; set; }
     }
 }

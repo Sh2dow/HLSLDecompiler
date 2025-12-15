@@ -1,4 +1,7 @@
-﻿namespace HlslDecompiler.Hlsl.FlowControl
+﻿using System.Collections.Generic;
+using HlslDecompiler.DirectXShaderModel;
+
+namespace HlslDecompiler.Hlsl.FlowControl
 {
     public class BreakStatement : IStatement
     {
@@ -10,5 +13,7 @@
 
         public HlslTreeNode Comparison { get; }
         public Closure Closure { get; }
+        public IDictionary<RegisterComponentKey, HlslTreeNode> Inputs { get; } = new Dictionary<RegisterComponentKey, HlslTreeNode>();
+        public IDictionary<RegisterComponentKey, HlslTreeNode> Outputs => Closure.Outputs;
     }
 }

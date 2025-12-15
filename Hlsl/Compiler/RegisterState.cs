@@ -19,6 +19,8 @@ namespace HlslDecompiler.Hlsl
         public IDictionary<RegisterKey, RegisterDeclaration> MethodInputRegisters { get; } = new Dictionary<RegisterKey, RegisterDeclaration>();
         public IDictionary<RegisterKey, RegisterDeclaration> MethodOutputRegisters { get; } = new Dictionary<RegisterKey, RegisterDeclaration>();
 
+        public IList<ResourceDefinition> ResourceDefinitions { get; } = new List<ResourceDefinition>();
+
         private ShaderModel _shaderModel;
 
         public RegisterState(ShaderModel shaderModel)
@@ -298,6 +300,8 @@ namespace HlslDecompiler.Hlsl
                 }
             }
         }
+
+        public IDictionary<RegisterKey, RegisterDeclaration> RegisterDeclarations => _registerDeclarations;
 
         private static RegisterDeclaration CreateRegisterDeclarationFromRegisterKey(D3D9RegisterKey registerKey)
         {

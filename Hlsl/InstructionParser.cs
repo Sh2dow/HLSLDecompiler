@@ -11,9 +11,14 @@ namespace HlslDecompiler.Hlsl
 {
     class InstructionParser
     {
-        private Dictionary<RegisterComponentKey, HlslTreeNode> _activeOutputs;
         private RegisterState _registerState;
+        private IList<IStatement> _statements;
         private Stack<IStatement> _currentStatements;
+        private Stack<IList<IStatement>> _statementBodies;
+
+        private IStatement ActiveStatement => _currentStatements.Count != 0 ? _currentStatements.Peek() : null;
+        private IDictionary<RegisterComponentKey, HlslTreeNode> ActiveOutputs => ActiveStatement?.Outputs;
+        private IList<IStatement> ActiveStatementSequence => _statementBodies.Peek();
 
         public static HlslAst Parse(ShaderModel shader)
         {
@@ -23,32 +28,30 @@ namespace HlslDecompiler.Hlsl
 
         private HlslAst ParseToAst(ShaderModel shader)
         {
-            _activeOutputs = new Dictionary<RegisterComponentKey, HlslTreeNode>();
             _registerState = new RegisterState(shader);
+            _statements = new List<IStatement>();
             _currentStatements = new Stack<IStatement>();
-
-            LoadConstantOutputs(shader);
+            _statementBodies = new Stack<IList<IStatement>>();
+            _statementBodies.Push(_statements);
 
             int instructionPointer = 0;
-            while (instructionPointer < shader.Instructions.Count)
+            if (shader.Instructions[0] is D3D10Instruction)
             {
-                var instruction = shader.Instructions[instructionPointer];
-                if (instruction is D3D10Instruction d3D10Instruction)
+                while (instructionPointer < shader.Instructions.Count)
                 {
-                    ParseInstruction(d3D10Instruction);
+                    ParseInstruction(shader.Instructions[instructionPointer] as D3D10Instruction);
+                    instructionPointer++;
                 }
-                else if (instruction is D3D9Instruction d3D9Instruction)
-                {
-                    ParseInstruction(d3D9Instruction);
-                }
-                else
-                {
-                    throw new NotImplementedException();
-                }
-                instructionPointer++;
             }
-
-            return new HlslAst(_currentStatements.Pop(), _registerState);
+            else
+            {
+                while (instructionPointer < shader.Instructions.Count)
+                {
+                    ParseInstruction(shader.Instructions[instructionPointer] as D3D9Instruction);
+                    instructionPointer++;
+                }
+            }
+            return new HlslAst(_statements, _registerState);
         }
 
         private void ParseInstruction(D3D9Instruction instruction)
@@ -279,22 +282,6 @@ namespace HlslDecompiler.Hlsl
             }
         }
 
-        private void LoadConstantOutputs(ShaderModel shader)
-        {
-            foreach (ConstantBufferDescription constantBuffer in shader.ConstantBufferDescriptions)
-            {
-                // TODO
-                int registerNumber = constantBuffer.RegisterNumber;
-                var registerKey = new D3D10RegisterKey(OperandType.ConstantBuffer, registerNumber);
-                for (int i = 0; i < constantBuffer.Size; i++)
-                {
-                    var destinationKey = new RegisterComponentKey(registerKey, i);
-                    var shaderInput = new RegisterInputNode(destinationKey);
-                    SetActiveOutput(destinationKey, shaderInput);
-                }
-            }
-        }
-
         private void ParseAssignmentInstruction(D3D9Instruction instruction)
         {
             _registerState.DeclareDestinationRegister(instruction);
@@ -316,176 +303,93 @@ namespace HlslDecompiler.Hlsl
 
         private void InsertClip(Instruction instruction)
         {
-            Closure closure = GetCurrentClosure();
-            SetTempVariablesActive(closure);
-
-            HlslTreeNode value;
+            HlslTreeNode[] values;
             if (instruction is D3D10Instruction)
             {
-                value = new GroupNode(GetParameterRegisterKeys(instruction, 0, 15)
-                    .Select(k => _activeOutputs[k])
-                    .ToArray());
+                values = GetParameterRegisterKeys(instruction, 0, 15)
+                    .Select(k => GetActiveOutput(k))
+                    .ToArray();
             }
             else
             {
-                value = new GroupNode(GetDestinationKeys(instruction)
-                    .Select(k => _activeOutputs[k])
-                    .ToArray());
+                values = GetDestinationKeys(instruction)
+                    .Select(k => GetActiveOutput(k))
+                    .ToArray();
             }
-            var clip = new ClipStatement(value, closure);
-
-            StatementSequence sequence = GetOrCreateStatementSequence(closure);
-            sequence.Statements.Add(clip);
+            var clip = new ClipStatement(values, ActiveOutputs);
+            IList<IStatement> sequence = ActiveStatementSequence;
+            sequence.Add(clip);
         }
 
         private void InsertLoop(Instruction instruction)
         {
-            Closure closure = GetCurrentClosure();
-            SetTempVariablesActive(closure);
-
             uint repeatCount = _registerState.FindConstantIntRegister(instruction.GetParamRegisterNumber(0))[0];
-            var loop = new LoopStatement(repeatCount, closure);
-
-            StatementSequence sequence = GetOrCreateStatementSequence(closure);
-            sequence.Statements.Add(loop);
+            var loop = new LoopStatement(repeatCount, ActiveOutputs);
+            ActiveStatementSequence.Add(loop);
             _currentStatements.Push(loop);
-            _currentStatements.Push(loop.Body);
-        }
-
-        private void InsertBreak(D3D9Instruction instruction)
-        {
-            Closure closure = GetCurrentClosure();
-            SetTempVariablesActive(closure);
-
-            HlslTreeNode comparison = new GroupNode(Enumerable.Range(0, 4)
-                .Select(i => GetInputs(instruction, i))
-                .Select(inputs => new ComparisonNode(inputs[0], inputs[1], instruction.Comparison))
-                .ToArray());
-            var breakStatement = new BreakStatement(comparison, closure);
-
-            StatementSequence sequence = GetOrCreateStatementSequence(closure);
-            sequence.Statements.Add(breakStatement);
+            _statementBodies.Push(loop.Body);
         }
 
         private void EndLoop()
         {
-            Closure closure = GetCurrentClosure();
-            SetTempVariablesActive(closure);
+            _statementBodies.Pop();
+            while (!(_currentStatements.Pop() is LoopStatement)) { }
+        }
 
-            LoopStatement loop;
-            while ((loop = _currentStatements.Pop() as LoopStatement) == null)
-            {
-            }
-            loop.EndClosure = closure;
+        private void InsertBreak(D3D9Instruction instruction)
+        {
+            HlslTreeNode comparison = new ComparisonNode(
+                GetInputs(instruction, 0)[0],
+                GetInputs(instruction, 0)[1],
+                instruction.Comparison);
+            var breakStatement = new BreakStatement(comparison, new Closure(new Dictionary<RegisterComponentKey, HlslTreeNode>(ActiveOutputs)));
+            IList<IStatement> sequence = ActiveStatementSequence;
+            sequence.Add(breakStatement);
         }
 
         private void InsertIfStatement(D3D9Instruction instruction)
         {
-            Closure closure = GetCurrentClosure();
-            SetTempVariablesActive(closure);
-
-            HlslTreeNode comparison = new GroupNode(Enumerable.Range(0, 4)
+            HlslTreeNode[] comparisons = Enumerable.Range(0, 4)
                 .Select(i => GetInputs(instruction, i))
                 .Select(inputs => new ComparisonNode(inputs[0], inputs[1], instruction.Comparison))
-                .ToArray());
-            var ifStatement = new IfStatement(comparison, closure);
-
-            StatementSequence sequence = GetOrCreateStatementSequence(closure);
-            sequence.Statements.Add(ifStatement);
+                .ToArray();
+            var ifStatement = new IfStatement(comparisons, ActiveOutputs);
+            ActiveStatementSequence.Add(ifStatement);
             _currentStatements.Push(ifStatement);
-            _currentStatements.Push(ifStatement.TrueBody);
+            _statementBodies.Push(ifStatement.TrueBody);
         }
 
         private void SwitchToElseBranch()
         {
-            Closure closure = GetCurrentClosure();
-
-            _currentStatements.Pop();
+            _statementBodies.Pop();
             IfStatement ifStatement = _currentStatements.Peek() as IfStatement;
-            _activeOutputs = ifStatement.Closure.Outputs;
-            ifStatement.TrueEndClosure = closure;
-            ifStatement.FalseBody = new StatementSequence(ifStatement.Closure);
-            _currentStatements.Push(ifStatement.FalseBody);
+            ifStatement.FalseBody = new List<IStatement>();
+            _statementBodies.Push(ifStatement.FalseBody);
         }
 
         private void EndIf(D3D9Instruction instruction)
         {
-            Closure closure = GetCurrentClosure();
-            SetTempVariablesActive(closure);
-
-            IfStatement ifStatement;
-            while ((ifStatement = _currentStatements.Pop() as IfStatement) == null)
-            {
-            }
-            if (ifStatement.FalseBody != null)
-            {
-                ifStatement.FalseEndClosure = closure;
-            }
-            else
-            {
-                ifStatement.TrueEndClosure = closure;
-            }
+            _statementBodies.Pop();
+            while (!(_currentStatements.Pop() is IfStatement)) { }
         }
 
         private void InsertReturnStatement()
         {
-            Closure closure = GetCurrentClosure();
-            var returnStatement = new ReturnStatement(closure);
-
-            StatementSequence sequence = GetOrCreateStatementSequence(closure);
-            sequence.Statements.Add(returnStatement);
-        }
-
-        private Closure GetCurrentClosure()
-        {
-            return new Closure(_activeOutputs.ToDictionary(o => o.Key, o =>
-            {
-                if (o.Key.RegisterKey.IsTempRegister && o.Value is not TempAssignmentNode)
-                {
-                    if (o.Value is TempVariableNode existingVariable && existingVariable.RegisterComponentKey.Equals(o.Key))
-                    {
-                        return o.Value;
-                    }
-                    var tempVariable = new TempVariableNode(o.Key);
-                    return new TempAssignmentNode(tempVariable, o.Value);
-                }
-                return o.Value;
-            }));
-        }
-
-        private StatementSequence GetOrCreateStatementSequence(Closure closure)
-        {
-            if (_currentStatements.TryPeek(out IStatement statement) && statement is StatementSequence)
-            {
-                return (StatementSequence)statement;
-            }
-
-            var sequence = new StatementSequence(closure);
-            _currentStatements.Push(sequence);
-            return sequence;
-        }
-
-        private void SetTempVariablesActive(Closure closure)
-        {
-            foreach (var output in closure.Outputs.Where(o => o.Key.RegisterKey.IsTempRegister))
-            {
-                if (output.Value is TempAssignmentNode tempAssignment)
-                {
-                    SetActiveOutput(output.Key, tempAssignment.TempVariable);
-                }
-            }
+            var returnStatement = new ReturnStatement(ActiveOutputs);
+            IList<IStatement> sequence = ActiveStatementSequence;
+            sequence.Add(returnStatement);
         }
 
         private void SetActiveOutput(RegisterComponentKey outputRegisterComponent, HlslTreeNode value)
         {
-            if (_activeOutputs.TryGetValue(outputRegisterComponent, out HlslTreeNode existing) && existing is TempVariableNode tempVariable)
+            if (ActiveOutputs.TryGetValue(outputRegisterComponent, out HlslTreeNode existing) && existing is TempVariableNode tempVariable)
             {
                 value = new TempAssignmentNode(tempVariable, value)
                 {
                     IsReassignment = true
                 };
             }
-            _activeOutputs[outputRegisterComponent] = value;
+            ActiveOutputs[outputRegisterComponent] = value;
         }
 
         private void ParseAssignmentInstruction(D3D10Instruction instruction)
@@ -867,7 +771,7 @@ namespace HlslDecompiler.Hlsl
             {
                 RegisterComponentKey inputKey = GetParamRegisterComponentKey(instruction, parameterIndex, componentIndex);
                 SourceModifier modifier = instruction.GetSourceModifier(parameterIndex);
-                inputs[i] = ApplyModifier(_activeOutputs[inputKey], modifier);
+                inputs[i] = ApplyModifier(GetActiveOutput(inputKey), modifier);
                 parameterIndex++;
             }
             return inputs;
@@ -888,7 +792,7 @@ namespace HlslDecompiler.Hlsl
                 else
                 {
                     var inputKey = GetParamRegisterComponentKey(instruction, inputParameterIndex, componentIndex);
-                    HlslTreeNode input = _activeOutputs[inputKey];
+                    HlslTreeNode input = GetActiveOutput(inputKey);
                     D3D10OperandModifier modifier = instruction.GetOperandModifier(inputParameterIndex);
                     input = ApplyModifier(input, modifier);
                     inputs[i] = input;
@@ -903,7 +807,7 @@ namespace HlslDecompiler.Hlsl
             for (int i = 0; i < numComponents; i++)
             {
                 RegisterComponentKey inputKey = GetParamRegisterComponentKey(instruction, inputParameterIndex, i);
-                HlslTreeNode input = _activeOutputs[inputKey];
+                HlslTreeNode input = GetActiveOutput(inputKey);
                 if (instruction is D3D9Instruction d9Instruction)
                 {
                     var modifier = d9Instruction.GetSourceModifier(inputParameterIndex);
@@ -1059,6 +963,22 @@ namespace HlslDecompiler.Hlsl
                 builder.Append(b);
             }
             return builder.ToString();
+        }
+
+        private HlslTreeNode GetActiveOutput(RegisterComponentKey registerComponent)
+        {
+            if (registerComponent.RegisterKey is D3D10RegisterKey d3D10RegisterKey && d3D10RegisterKey.OperandType == OperandType.Immediate32)
+            {
+                if (d3D10RegisterKey.ImmediateSingle != null)
+                {
+                    if (d3D10RegisterKey.ImmediateSingle.Length == 1)
+                    {
+                        return new ConstantNode(d3D10RegisterKey.ImmediateSingle[0]);
+                    }
+                    return new ConstantNode(d3D10RegisterKey.ImmediateSingle[registerComponent.ComponentIndex]);
+                }
+            }
+            return ActiveOutputs[registerComponent];
         }
     }
 }

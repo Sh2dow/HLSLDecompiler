@@ -2,7 +2,7 @@
 Decompiles Shader Model 3.0 shaders into HLSL code
 
 ## Usage
-`HlslDecompiler [--ast] shader.fxc`
+`HlslDecompiler [--ast] [--print] shader.fxc`
 
 The program will output the assembly listing in shader.asm, e.g.
 ```
@@ -13,7 +13,7 @@ mov oC0.x, -v0.z_abs
 mad oC0.yzw, v0.xxx, c0.xyy, c0.yxz
 ```
 and the decompiled HLSL code in shader.fx:
-```
+```hlsl
 float4 main(float3 texcoord : TEXCOORD) : COLOR
 {
 	float4 o;
@@ -26,8 +26,8 @@ float4 main(float3 texcoord : TEXCOORD) : COLOR
 ```
 
 With the --ast option, the program will attempt generate more readable HLSL.
-It does this by taking the shader bytecode, constructing an abstract syntax tree, simplyfying it and compiling to HLSL:
-```
+It does this by taking the shader bytecode, constructing an abstract syntax tree, simplifying it and compiling to HLSL:
+```hlsl
 float4 main(float3 texcoord : TEXCOORD) : COLOR
 {
 	return float4(-abs(texcoord.z), texcoord.x, 1, 2);

@@ -7,44 +7,49 @@ namespace HlslDecompiler.DirectXShaderModel
 {
     public class AsmWriter
     {
-        private ShaderModel shader;
-        private StreamWriter asmWriter;
+        private ShaderModel _shader;
+        private StreamWriter _asmWriter;
         private IDictionary<RegisterKey, int> _samplerDimensions = new Dictionary<RegisterKey, int>();
 
         public AsmWriter(ShaderModel shader)
         {
-            this.shader = shader;
+            this._shader = shader;
         }
 
         void WriteLine(string value)
         {
-            asmWriter.WriteLine(value);
+            _asmWriter.WriteLine(value);
         }
 
         void WriteLine(string format, params object[] args)
         {
-            asmWriter.WriteLine(format, args);
+            _asmWriter.WriteLine(format, args);
         }
 
-        static string GetDestinationName(Instruction instruction)
+        private string GetDestinationName(Instruction instruction)
         {
             int destIndex = instruction.GetDestinationParamIndex();
-            string registerName = instruction.GetParamRegisterName(destIndex);
+            string registerName = (instruction is D3D9Instruction d3D9Instruction)
+                ? GetParamRegisterName(d3D9Instruction, destIndex)
+                : GetParamRegisterName(instruction as D3D10Instruction, destIndex);
+            if (instruction is D3D10Instruction d3D10Instruction && d3D10Instruction.Opcode == D3D10Opcode.DclConstantBuffer)
+            {
+                return registerName;
+            }
             int destinationLength = instruction.GetDestinationSemanticSize();
             string writeMaskName = instruction.GetDestinationWriteMaskName(destinationLength);
-
             return $"{registerName}{writeMaskName}";
         }
 
-        private static string GetSourceName(D3D9Instruction instruction, int srcIndex, int? destinationLength = null)
+        private string GetSourceName(D3D9Instruction instruction, int srcIndex, int? destinationLength = null)
         {
-            string sourceName = instruction.GetParamRegisterName(srcIndex);
+            string sourceName = GetParamRegisterName(instruction, srcIndex);
             sourceName += instruction.GetSourceSwizzleName(srcIndex, destinationLength);
             sourceName = ApplyModifier(instruction.GetSourceModifier(srcIndex), sourceName);
             return sourceName;
         }
 
-        private static string GetSourceName(D3D10Instruction instruction, int srcIndex)
+        private string GetSourceName(D3D10Instruction instruction, int srcIndex)
         {
             var operandType = instruction.GetOperandType(srcIndex);
             if (operandType == OperandType.Immediate32)
@@ -55,7 +60,7 @@ namespace HlslDecompiler.DirectXShaderModel
                     string immediate;
                     if (instruction.Opcode == D3D10Opcode.Discard)
                     {
-                        immediate = instruction.GetParamInt(srcIndex).ToString();
+                        immediate = instruction.GetParamInt(srcIndex).ToString(System.Globalization.CultureInfo.InvariantCulture);
                     }
                     else
                     {
@@ -63,17 +68,8 @@ namespace HlslDecompiler.DirectXShaderModel
                     }
                     return $"l({immediate})";
                 }
-                else
-                {
-                    string immediate0 = ConstantFormatter.Format(instruction.GetParamSingle(srcIndex, 0));
-                    string immediate1 = ConstantFormatter.Format(instruction.GetParamSingle(srcIndex, 1));
-                    string immediate2 = ConstantFormatter.Format(instruction.GetParamSingle(srcIndex, 2));
-                    string immediate3 = ConstantFormatter.Format(instruction.GetParamSingle(srcIndex, 3));
-                    return $"l({immediate0}, {immediate1}, {immediate2}, {immediate3})";
-                }
             }
-
-            string sourceName = instruction.GetParamRegisterName(srcIndex);
+            string sourceName = GetParamRegisterName(instruction, srcIndex);
             sourceName += instruction.GetSourceSwizzleName(srcIndex);
             sourceName = ApplyModifier(instruction.GetOperandModifier(srcIndex), sourceName);
             return sourceName;
@@ -82,12 +78,12 @@ namespace HlslDecompiler.DirectXShaderModel
         public void Write(string asmFilename)
         {
             var asmFile = new FileStream(asmFilename, FileMode.Create, FileAccess.Write);
-            asmWriter = new StreamWriter(asmFile);
+            _asmWriter = new StreamWriter(asmFile);
 
-            string shaderType = (shader.Type == ShaderType.Vertex) ? "vs" : "ps";
-            WriteLine("{0}_{1}_{2}", shaderType, shader.MajorVersion, shader.MinorVersion);
+            string shaderType = (_shader.Type == ShaderType.Vertex) ? "vs" : "ps";
+            WriteLine("{0}_{1}_{2}", shaderType, _shader.MajorVersion, _shader.MinorVersion);
 
-            foreach (Instruction instruction in shader.Instructions)
+            foreach (Instruction instruction in _shader.Instructions)
             {
                 if (instruction is D3D10Instruction d3D10Instruction)
                 {
@@ -99,7 +95,7 @@ namespace HlslDecompiler.DirectXShaderModel
                 }
             }
 
-            asmWriter.Dispose();
+            _asmWriter.Dispose();
             asmFile.Dispose();
         }
 
@@ -276,7 +272,7 @@ namespace HlslDecompiler.DirectXShaderModel
                         GetSourceName(instruction, 1), GetSourceName(instruction, 2));
                     break;
                 case Opcode.SinCos:
-                    if (shader.MajorVersion >= 3)
+                    if (_shader.MajorVersion >= 3)
                     {
                         WriteLine("sincos {0}, {1}", GetDestinationName(instruction),
                             GetSourceName(instruction, 1));
@@ -292,7 +288,7 @@ namespace HlslDecompiler.DirectXShaderModel
                         GetSourceName(instruction, 1), GetSourceName(instruction, 2));
                     break;
                 case Opcode.Tex:
-                    if ((shader.MajorVersion == 1 && shader.MinorVersion >= 4) || (shader.MajorVersion > 1))
+                    if ((_shader.MajorVersion == 1 && _shader.MinorVersion >= 4) || (_shader.MajorVersion > 1))
                     {
                         if (instruction.TexldControls.HasFlag(TexldControls.Project))
                         {
@@ -422,20 +418,22 @@ namespace HlslDecompiler.DirectXShaderModel
 
         private static string GetModifier(D3D9Instruction instruction)
         {
-            ResultModifier resultModifier = instruction.GetDestinationResultModifier();
-            switch (resultModifier)
+            // Ensure ResultModifier is marked with [Flags] in its definition (elsewhere in the codebase)
+            string result = "";
+            var modifier = instruction.GetDestinationResultModifier();
+            if (modifier.HasFlag(ResultModifier.Saturate))
             {
-                case ResultModifier.None:
-                    return string.Empty;
-                case ResultModifier.Centroid:
-                    return "_centroid";
-                case ResultModifier.PartialPrecision:
-                    return "_pp";
-                case ResultModifier.Saturate:
-                    return "_sat";
-                default:
-                    throw new NotSupportedException("Not supported result modifier " + resultModifier);
+                result += "_sat";
             }
+            if (modifier.HasFlag(ResultModifier.PartialPrecision))
+            {
+                result += "_pp";
+            }
+            if (modifier.HasFlag(ResultModifier.Centroid))
+            {
+                result += "_centroid";
+            }
+            return result;
         }
 
         private static string ApplyModifier(D3D10OperandModifier modifier, string value)
@@ -490,6 +488,164 @@ namespace HlslDecompiler.DirectXShaderModel
                 default:
                     throw new NotImplementedException();
             }
+        }
+
+        private string GetParamRegisterName(D3D9Instruction instruction, int index)
+        {
+            var registerType = instruction.GetParamRegisterType(index);
+            int registerNumber = instruction.GetParamRegisterNumber(index);
+            string registerTypeName;
+            switch (registerType)
+            {
+                case RegisterType.Addr:
+                    registerTypeName = "a";
+                    break;
+                case RegisterType.AttrOut:
+                    registerTypeName = "oD";
+                    break;
+                case RegisterType.Const:
+                    registerTypeName = "c";
+                    break;
+                case RegisterType.Const2:
+                    registerTypeName = "c";
+                    registerNumber += 2048;
+                    break;
+                case RegisterType.Const3:
+                    registerTypeName = "c";
+                    registerNumber += 4096;
+                    break;
+                case RegisterType.Const4:
+                    registerTypeName = "c";
+                    registerNumber += 6144;
+                    break;
+                case RegisterType.ConstBool:
+                    registerTypeName = "b";
+                    break;
+                case RegisterType.ConstInt:
+                    registerTypeName = "i";
+                    break;
+                case RegisterType.Input:
+                    registerTypeName = "v";
+                    break;
+                case RegisterType.Output:
+                    if (_shader.MajorVersion == 1)
+                    {
+                        registerTypeName = "oT";
+                    }
+                    else
+                    {
+                        registerTypeName = "o";
+                    }
+                    break;
+                case RegisterType.RastOut:
+                    if (registerNumber == 0)
+                    {
+                        return "oPos";
+                    }
+                    else if (registerNumber == 1)
+                    {
+                        return "oFog";
+                    }
+                    else if (registerNumber == 2)
+                    {
+                        return "oPts";
+                    }
+                    throw new NotImplementedException();
+                case RegisterType.Temp:
+                    registerTypeName = "r";
+                    break;
+                case RegisterType.Sampler:
+                    registerTypeName = "s";
+                    break;
+                case RegisterType.ColorOut:
+                    registerTypeName = "oC";
+                    break;
+                case RegisterType.DepthOut:
+                    return "oDepth";
+                case RegisterType.MiscType:
+                    if (registerNumber == 0)
+                    {
+                        return "vPos";
+                    }
+                    else if (registerNumber == 1)
+                    {
+                        return "vFace";
+                    }
+                    else
+                    {
+                        throw new NotImplementedException();
+                    }
+                case RegisterType.Loop:
+                    return "aL";
+                default:
+                    throw new NotImplementedException();
+            }
+            if (instruction.Params.HasRelativeAddressing(index))
+            {
+                RegisterType relativeType = instruction.GetRelativeParamRegisterType(index);
+                switch (relativeType)
+                {
+                    case RegisterType.Loop:
+                        if (registerNumber != 0)
+                        {
+                            return $"{registerTypeName}[{registerNumber} + aL]";
+                        }
+                        return $"{registerTypeName}[aL]";
+                    case RegisterType.Addr:
+                        if (registerNumber != 0)
+                        {
+                            return $"{registerTypeName}[{registerNumber} + a0.x]";
+                        }
+                        return $"{registerTypeName}[a0.x]";
+                    default:
+                        throw new NotSupportedException(relativeType.ToString());
+                }
+            }
+            return registerTypeName + registerNumber;
+        }
+
+        private static string GetParamRegisterName(D3D10Instruction instruction, int index)
+        {
+            var operandType = instruction.GetOperandType(index);
+            int registerNumber = instruction.GetParamRegisterNumber(index);
+            string registerTypeName;
+            string size = "";
+            switch (operandType)
+            {
+                case OperandType.Input:
+                    registerTypeName = "v";
+                    break;
+                case OperandType.Output:
+                    registerTypeName = "o";
+                    break;
+                case OperandType.Temp:
+                    registerTypeName = "r";
+                    break;
+                case OperandType.ConstantBuffer:
+                    registerTypeName = "cb";
+                    size = "[" + GetParamConstantBufferOffsetSafe(instruction, index) + "]";
+                    break;
+                case OperandType.Resource:
+                    registerTypeName = "t";
+                    break;
+                case OperandType.Sampler:
+                    registerTypeName = "s";
+                    break;
+                default:
+                    throw new NotImplementedException();
+            }
+            return $"{registerTypeName}{registerNumber}{size}";
+        }
+
+        // Helper for patch: implement GetParamConstantBufferOffset if not present
+        private static int GetParamConstantBufferOffsetSafe(D3D10Instruction instruction, int index)
+        {
+            var method = instruction.GetType().GetMethod("GetParamConstantBufferOffset");
+            if (method != null)
+            {
+                return (int)method.Invoke(instruction, new object[] { index });
+            }
+            throw new NotImplementedException("GetParamConstantBufferOffset not implemented for this instruction type");
         }
     }
 }

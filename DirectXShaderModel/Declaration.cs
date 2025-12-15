@@ -1,4 +1,4 @@
-﻿﻿using System;
+﻿using System;
 
 namespace HlslDecompiler.DirectXShaderModel
 {
@@ -53,36 +53,33 @@ namespace HlslDecompiler.DirectXShaderModel
     // https://docs.microsoft.com/en-us/windows-hardware/drivers/display/dcl-instruction
     public class RegisterDeclaration
     {
-        private readonly int _maskedLength;
-
-        public RegisterDeclaration(RegisterKey registerKey, string semantic, int maskedLength)
+        public RegisterDeclaration(RegisterKey registerKey, string semantic, int writeMask, ResultModifier resultModifier)
         {
             RegisterKey = registerKey;
             Semantic = semantic;
-            _maskedLength = maskedLength;
+            WriteMask = writeMask;
+            ResultModifier = resultModifier;
+        }
+
+        public RegisterDeclaration(RegisterKey registerKey, string semantic, int writeMask)
+            : this(registerKey, semantic, writeMask, ResultModifier.None)
+        {
         }
 
         public RegisterKey RegisterKey { get; }
         public string Semantic { get; }
+        public ResultModifier ResultModifier { get; }
         public string Name => Semantic.ToLower();
-
+        public int WriteMask { get; set; }
+        public int MaskedLength { get; set; }
         public string TypeName
         {
             get
             {
-                switch (_maskedLength)
-                {
-                    case 1:
-                        return "float";
-                    case 2:
-                        return "float2";
-                    case 3:
-                        return "float3";
-                    case 4:
-                        return "float4";
-                    default:
-                        throw new InvalidOperationException();
-                }
+                string centroid = ResultModifier.HasFlag(ResultModifier.Centroid) ? "centroid " : "";
+                string type = ResultModifier.HasFlag(ResultModifier.PartialPrecision) ? "half" : "float";
+                string length = MaskedLength > 1 ? MaskedLength.ToString() : "";
+                return centroid + type + length;
             }
         }
 

@@ -1,16 +1,17 @@
 ﻿using HlslDecompiler.DirectXShaderModel;
-using HlslDecompiler.Hlsl;
+using HlslDecompiler.Util;
 using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 
-namespace HlslDecompiler
+namespace HlslDecompiler.Hlsl
 {
     public class HlslSimpleWriter : HlslWriter
     {
         private int _loopVariableIndex = -1;
         private readonly CultureInfo _culture = CultureInfo.InvariantCulture;
+        private Dictionary<RegisterKey, int> _registerWriteMasks;
 
         public HlslSimpleWriter(ShaderModel shader)
             : base(shader)
@@ -22,12 +23,17 @@ namespace HlslDecompiler
             WriteLine("{0} o;", GetMethodReturnType());
             WriteLine();
 
+            _registerWriteMasks = FindTemporaryRegisterAssignments(_shader.Instructions);
             WriteTemporaryVariableDeclarations();
             foreach (Instruction instruction in _shader.Instructions)
             {
-                if (instruction is D3D9Instruction d9Instruction)
+                if (instruction is D3D9Instruction d3d9Instruction)
                 {
-                    WriteInstruction(d9Instruction);
+                    WriteInstruction(d3d9Instruction);
+                }
+                else if (instruction is D3D10Instruction d9d10Instruction)
+                {
+                    WriteInstruction(d9d10Instruction);
                 }
             }
 
@@ -37,11 +43,9 @@ namespace HlslDecompiler
 
         private void WriteTemporaryVariableDeclarations()
         {
-            Dictionary<string, int> tempRegisters = FindTemporaryRegisterAssignments();
-
-            foreach (var registerName in tempRegisters.Keys)
+            foreach (var register in _registerWriteMasks)
             {
-                int writeMask = tempRegisters[registerName];
+                int writeMask = register.Value;
                 string writeMaskName;
                 switch (writeMask)
                 {
@@ -58,37 +62,70 @@ namespace HlslDecompiler
                         writeMaskName = "float4";
                         break;
                     default:
-                        // TODO
                         writeMaskName = "float4";
                         break;
-                        //throw new NotImplementedException();
                 }
-                WriteLine("{0} {1};", writeMaskName, registerName);
+                WriteLine("{0} {1};", writeMaskName, GetTempRegisterName(register.Key));
             }
         }
 
-        private Dictionary<string, int> FindTemporaryRegisterAssignments()
+        private static Dictionary<RegisterKey, int> FindTemporaryRegisterAssignments(IList<Instruction> instructions)
         {
-            var tempRegisters = new Dictionary<string, int>();
-            foreach (Instruction instruction in _shader.Instructions.Where(i => i.HasDestination))
+            var tempRegisters = new Dictionary<RegisterKey, int>();
+            foreach (Instruction instruction in instructions.Where(i => i.HasDestination))
             {
                 int destIndex = instruction.GetDestinationParamIndex();
-                if (instruction is D3D9Instruction d3D9Instruction && d3D9Instruction.GetParamRegisterType(destIndex) == RegisterType.Temp)
+                if (instruction is D3D9Instruction d3D9Instruction
+                    && (d3D9Instruction.GetParamRegisterType(destIndex) == RegisterType.Temp
+                    || d3D9Instruction.GetParamRegisterType(destIndex) == RegisterType.Addr))
                 {
                     int writeMask = instruction.GetDestinationWriteMask();
 
-                    string registerName = instruction.GetParamRegisterName(destIndex);
-                    if (tempRegisters.ContainsKey(registerName))
+                    var registerKey = instruction.GetParamRegisterKey(destIndex);
+                    if (!tempRegisters.TryAdd(registerKey, writeMask))
                     {
-                        tempRegisters[registerName] |= writeMask;
+                        tempRegisters[registerKey] |= writeMask;
                     }
-                    else
+                }
+                else if (instruction is D3D10Instruction d3D10Instruction
+                    && d3D10Instruction.GetParamRegisterKey(destIndex).IsTempRegister)
+                {
+                    int writeMask = instruction.GetDestinationWriteMask();
+
+                    var registerKey = instruction.GetParamRegisterKey(destIndex);
+                    if (!tempRegisters.TryAdd(registerKey, writeMask))
                     {
-                        tempRegisters.Add(registerName, writeMask);
+                        tempRegisters[registerKey] |= writeMask;
                     }
                 }
             }
             return tempRegisters;
+        }
+
+        private static String GetTempRegisterName(RegisterKey registerKey)
+        {
+            if (registerKey.IsTempRegister)
+            {
+                return "r" + registerKey.Number;
+            }
+            throw new NotImplementedException();
+        }
+
+        private static string GetModifier(D3D9Instruction instruction)
+        {
+            string source = "{1}";
+            ResultModifier resultModifier = instruction.GetDestinationResultModifier();
+            if (resultModifier.HasFlag(ResultModifier.Saturate))
+            {
+                source = $"saturate({source})";
+            }
+            if (resultModifier.HasFlag(ResultModifier.PartialPrecision))
+            {
+                string size = instruction.GetDestinationMaskLength().ToString();
+                size = size == "1" ? "" : size;
+                source = $"half{size}({source})";
+            }
+            return "{0} = " + source + ";";
         }
 
         private void WriteInstruction(D3D9Instruction instruction)
@@ -96,12 +133,12 @@ namespace HlslDecompiler
             switch (instruction.Opcode)
             {
                 case Opcode.Abs:
-                    WriteLine("{0} = abs({1});", GetDestinationName(instruction),
-                        GetSourceName(instruction, 1));
+                    WriteLine(GetModifier(instruction), GetDestinationName(instruction),
+                        $"abs({GetSourceName(instruction, 1)})");
                     break;
                 case Opcode.Add:
-                    WriteLine("{0} = {1} + {2};", GetDestinationName(instruction),
-                        GetSourceName(instruction, 1), GetSourceName(instruction, 2));
+                    WriteLine(GetModifier(instruction), GetDestinationName(instruction),
+                        $"{GetSourceName(instruction, 1)} + {GetSourceName(instruction, 2)}");
                     break;
                 case Opcode.BreakC:
                     string ifComparisonBreak;
@@ -131,21 +168,25 @@ namespace HlslDecompiler
                     WriteLine("if ({0} {2} {1}) break;", GetSourceName(instruction, 0), GetSourceName(instruction, 1), ifComparisonBreak);
                     break;
                 case Opcode.Cmp:
-                    // TODO: should be per-component
-                    WriteLine("{0} = ({1} >= 0) ? {2} : {3};", GetDestinationName(instruction),
-                        GetSourceName(instruction, 1), GetSourceName(instruction, 2), GetSourceName(instruction, 3));
+                    WriteLine(GetModifier(instruction), GetDestinationName(instruction),
+                        $"({GetSourceName(instruction, 1)} >= 0) ? {GetSourceName(instruction, 2)} : {GetSourceName(instruction, 3)}");
                     break;
                 case Opcode.DP2Add:
-                    WriteLine("{0} = dot({1}, {2}) + {3};", GetDestinationName(instruction),
-                        GetSourceName(instruction, 1), GetSourceName(instruction, 2), GetSourceName(instruction, 3));
+                    WriteLine(GetModifier(instruction), GetDestinationName(instruction),
+                        $"dot({GetSourceName(instruction, 1)}, {GetSourceName(instruction, 2)}) + {GetSourceName(instruction, 3)}");
                     break;
                 case Opcode.Dp3:
-                    WriteLine("{0} = dot({1}, {2});", GetDestinationName(instruction),
-                        GetSourceName(instruction, 1), GetSourceName(instruction, 2));
-                    break;
                 case Opcode.Dp4:
-                    WriteLine("{0} = dot({1}, {2});", GetDestinationName(instruction),
-                        GetSourceName(instruction, 1), GetSourceName(instruction, 2));
+                    WriteLine(GetModifier(instruction), GetDestinationName(instruction),
+                        $"dot({GetSourceName(instruction, 1)}, {GetSourceName(instruction, 2)})");
+                    break;
+                case Opcode.DSX:
+                    WriteLine(GetModifier(instruction), GetDestinationName(instruction),
+                        $"ddx({GetSourceName(instruction, 1)})");
+                    break;
+                case Opcode.DSY:
+                    WriteLine(GetModifier(instruction), GetDestinationName(instruction),
+                        $"ddy({GetSourceName(instruction, 1)})");
                     break;
                 case Opcode.Else:
                     indent = indent.Substring(0, indent.Length - 1);
@@ -345,6 +386,62 @@ namespace HlslDecompiler
             }
         }
 
+        private void WriteInstruction(D3D10Instruction instruction)
+        {
+            switch (instruction.Opcode)
+            {
+                case D3D10Opcode.Add:
+                    WriteLine("{0} = {1} + {2};", GetDestinationName(instruction), GetSourceName(instruction, 1), GetSourceName(instruction, 2));
+                    break;
+                case D3D10Opcode.DerivRtx:
+                    WriteLine("{0} = ddx({1});", GetDestinationName(instruction), GetSourceName(instruction, 1));
+                    break;
+                case D3D10Opcode.DerivRty:
+                    WriteLine("{0} = ddy({1});", GetDestinationName(instruction), GetSourceName(instruction, 1));
+                    break;
+                case D3D10Opcode.Discard:
+                    WriteLine("clip({0});", GetSourceName(instruction, 0));
+                    break;
+                case D3D10Opcode.Dp2:
+                case D3D10Opcode.Dp3:
+                case D3D10Opcode.Dp4:
+                    WriteLine("{0} = dot({1}, {2});", GetDestinationName(instruction), GetSourceName(instruction, 1), GetSourceName(instruction, 2));
+                    break;
+                case D3D10Opcode.GE:
+                    WriteLine("{0} = ({1} >= {2}) ? -1 : 0;", GetDestinationName(instruction), GetSourceName(instruction, 1), GetSourceName(instruction, 2));
+                    break;
+                case D3D10Opcode.Mad:
+                    WriteLine("{0} = {1} * {2} + {3};", GetDestinationName(instruction),
+                        GetSourceName(instruction, 1), GetSourceName(instruction, 2), GetSourceName(instruction, 3));
+                    break;
+                case D3D10Opcode.Mov:
+                    WriteLine("{0} = {1};", GetDestinationName(instruction), GetSourceName(instruction, 1));
+                    break;
+                case D3D10Opcode.MovC:
+                    WriteLine("{0} = ({1} != 0) ? {2} : {3};", GetDestinationName(instruction), GetSourceName(instruction, 1), GetSourceName(instruction, 2), GetSourceName(instruction, 3));
+                    break;
+                case D3D10Opcode.Mul:
+                    WriteLine("{0} = {1} * {2};", GetDestinationName(instruction), GetSourceName(instruction, 1), GetSourceName(instruction, 2));
+                    break;
+                case D3D10Opcode.Rsq:
+                    WriteLine("{0} = 1 / sqrt({1});", GetDestinationName(instruction), GetSourceName(instruction, 1));
+                    break;
+                case D3D10Opcode.Sample:
+                    var samplerKey = instruction.GetParamRegisterKey(2);
+                    int texCoordLength = _registers.ResourceDefinitions
+                        .Where(d => d.ShaderInputType == D3DShaderInputType.Texture)
+                        .First(d => d.BindPoint == samplerKey.Number)
+                        .GetDimensionSize();
+                    WriteLine("{0} = {2}.Sample({3}, {1});", GetDestinationName(instruction), GetSourceName(instruction, 1, texCoordLength), GetSourceName(instruction, 2), GetSourceName(instruction, 3));
+                    break;
+                case D3D10Opcode.Sqrt:
+                    WriteLine("{0} = sqrt({1});", GetDestinationName(instruction), GetSourceName(instruction, 1));
+                    break;
+                default:
+                    break;
+            }
+        }
+
         private string GetDestinationName(Instruction instruction)
         {
             int destIndex = instruction.GetDestinationParamIndex();
@@ -430,7 +527,7 @@ namespace HlslDecompiler
 
             sourceRegisterName += GetRelativeAddressingName(instruction, srcIndex);
             sourceRegisterName += instruction.GetSourceSwizzleName(srcIndex, destinationLength);
-            return ApplyModifier(instruction.GetSourceModifier(srcIndex), sourceRegisterName);
+            return ApplySourceModifier(instruction.GetSourceModifier(srcIndex), sourceRegisterName);
         }
 
         private static string GetRelativeAddressingName(Instruction instruction, int srcIndex)
@@ -569,26 +666,88 @@ namespace HlslDecompiler
             }
         }
 
-        private static string ApplyModifier(SourceModifier modifier, string value)
+        private string GetSourceName(D3D10Instruction instruction, int srcIndex, int? destinationLength = null)
         {
-            return modifier switch
+            string sourceRegisterName;
+
+            var registerKey = instruction.GetParamRegisterKey(srcIndex) as D3D10RegisterKey;
+            switch (registerKey.OperandType)
             {
-                SourceModifier.None => value,
-                SourceModifier.Negate => $"-{value}",
-                SourceModifier.Bias => $"{value}_bias",
-                SourceModifier.BiasAndNegate => $"-{value}_bias",
-                SourceModifier.Sign => $"{value}_bx2",
-                SourceModifier.SignAndNegate => $"-{value}_bx2",
-                SourceModifier.Complement => throw new NotImplementedException(),
-                SourceModifier.X2 => $"(2 * {value})",
-                SourceModifier.X2AndNegate => $"(-2 * {value})",
-                SourceModifier.DivideByZ => $"{value}_dz",
-                SourceModifier.DivideByW => $"{value}_dw",
-                SourceModifier.Abs => $"abs({value})",
-                SourceModifier.AbsAndNegate => $"-abs({value})",
-                SourceModifier.Not => throw new NotImplementedException(),
-                _ => throw new NotImplementedException(),
-            };
+                case OperandType.Immediate32:
+                    return GetSourceConstantValue(instruction, srcIndex, destinationLength);
+                default:
+                    sourceRegisterName = _registers.GetRegisterName(registerKey);
+                    break;
+            }
+            sourceRegisterName += instruction.GetSourceSwizzleName(srcIndex, destinationLength);
+            return ApplyModifier(instruction.GetOperandModifier(srcIndex), sourceRegisterName);
+        }
+
+        private static string GetSourceConstantValue(D3D10Instruction instruction, int srcIndex, int? destinationLength = null)
+        {
+            D3D10RegisterKey registerKey = instruction.GetParamRegisterKey(srcIndex) as D3D10RegisterKey;
+            byte[] swizzle = instruction.GetSourceSwizzleComponents(srcIndex);
+
+            if (destinationLength == null)
+            {
+                if (instruction.HasDestination)
+                {
+                    int writeMask = instruction.GetDestinationWriteMask();
+                    destinationLength = 0;
+                    for (int i = 0; i < 4; i++)
+                    {
+                        if ((writeMask & (1 << i)) != 0)
+                        {
+                            destinationLength++;
+                        }
+                    }
+                }
+                else
+                {
+                    destinationLength = 4;
+                }
+            }
+
+            if (registerKey.ImmediateSingle.Length == 1)
+            {
+                return ConstantFormatter.Format(registerKey.ImmediateSingle[0]);
+            }
+            string[] constant = swizzle
+                            .Take(destinationLength.Value)
+                            .Select(s => registerKey.ImmediateSingle[s])
+                            .Select(ConstantFormatter.Format)
+                            .ToArray();
+            return $"float{destinationLength.Value}(" + string.Join(", ", constant) + ")";
+        }
+
+        private static string ApplyModifier(D3D10OperandModifier modifier, string value)
+        {
+            if (modifier.HasFlag(D3D10OperandModifier.Abs))
+            {
+                value = $"abs({value})";
+            }
+            if (modifier.HasFlag(D3D10OperandModifier.Neg))
+            {
+                value = $"-({value})";
+            }
+            return value;
+        }
+
+        private static string ApplySourceModifier(SourceModifier modifier, string value)
+        {
+            switch (modifier)
+            {
+                case SourceModifier.None:
+                    return value;
+                case SourceModifier.Negate:
+                    return $"-({value})";
+                case SourceModifier.Abs:
+                    return $"abs({value})";
+                case SourceModifier.AbsAndNegate:
+                    return $"-abs({value})";
+                default:
+                    throw new NotImplementedException();
+            }
         }
     }
 }
