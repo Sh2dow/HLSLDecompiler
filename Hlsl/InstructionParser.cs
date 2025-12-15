@@ -215,7 +215,7 @@ namespace HlslDecompiler.Hlsl
             //System.Diagnostics.Debug.Assert(numElements == 1);
             System.Diagnostics.Debug.Assert(structMemberInfoOffset == 0);
 
-            return new ConstantDeclaration(name, registerSet, registerIndex, registerCount, cl, type, rows, columns);
+            return new ConstantDeclaration(name, registerSet, registerIndex, registerCount, cl, type, rows, columns, numElements);
         }
 
         private void LoadConstantDeclaration(ConstantDeclaration constant)

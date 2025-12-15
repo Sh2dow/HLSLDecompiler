@@ -1,6 +1,6 @@
 ﻿namespace HlslDecompiler.Hlsl
 {
-    public class LogOperation : ConsumerOperation
+    public class LogOperation : Operation
     {
         public LogOperation(HlslTreeNode value)
         {
@@ -10,3 +10,4 @@
         public override string Mnemonic => "log";
     }
 }
+
